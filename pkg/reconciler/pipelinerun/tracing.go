@@ -65,18 +65,24 @@ func initTracing(ctx context.Context, tracerProvider trace.TracerProvider, pr *v
 	}
 
 	// Adopt external delivery traceparent as remote parent
+	// Add span link to delivery trace if annotation exists
 	if pr.Annotations != nil && pr.Annotations[DeliveryTraceparentAnnotation] != "" {
 		deliveryTraceparent := pr.Annotations[DeliveryTraceparentAnnotation]
-		parentCarrier := map[string]string{"traceparent": deliveryTraceparent}
-		parentCtx := pro.Extract(ctx, propagation.MapCarrier(parentCarrier))
-		if !trace.SpanContextFromContext(parentCtx).IsValid() {
-			logger.Warnf("invalid delivery traceparent annotation value: %s", deliveryTraceparent)
+		// Parse delivery traceparent
+		deliveryCarrier := map[string]string{"traceparent": deliveryTraceparent}
+		deliveryCtx := pro.Extract(ctx, propagation.MapCarrier(deliveryCarrier))
+		deliverySpanCtx := trace.SpanContextFromContext(deliveryCtx)
+		if deliverySpanCtx.IsValid() {
+			// Add span link (NOT parent-child relationship)
+			span.AddLink(trace.Link{
+				SpanContext: deliverySpanCtx,
+				Attributes: []attribute.KeyValue{
+					attribute.String("link.type", "delivery_trace"),
+				},
+			})
+			logger.Debugf("added span link to delivery trace: %s", deliveryTraceparent)
 		} else {
-			pro.Inject(parentCtx, propagation.MapCarrier(spanContext))
-
-			logger.Debugf("adopted delivery traceparent as remote parent: %s", deliveryTraceparent)
-			pr.Status.SpanContext = spanContext
-			return parentCtx
+			logger.Warnf("invalid deliveryTraceparent annotation value: %s", deliveryTraceparent)
 		}
 	}
 
