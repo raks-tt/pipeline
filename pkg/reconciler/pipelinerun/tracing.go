@@ -36,6 +36,8 @@ const (
 	SpanContextAnnotation = "tekton.dev/pipelinerunSpanContext"
 	// TaskRunSpanContextAnnotation is the name of the Annotation used for propagating SpanContext to TaskRun
 	TaskRunSpanContextAnnotation = "tekton.dev/taskrunSpanContext"
+	// DeliveryTraceparentAnnotation is the name of the Annotation for external parent trace context
+	DeliveryTraceparentAnnotation = "tekton.dev/deliveryTraceparent"
 )
 
 // initialize tracing by creating the root span and injecting the
@@ -62,8 +64,36 @@ func initTracing(ctx context.Context, tracerProvider trace.TracerProvider, pr *v
 		return pro.Extract(ctx, propagation.MapCarrier(pr.Status.SpanContext))
 	}
 
+	// Parse delivery traceparent for span link (if annotation exists)
+	// This creates a correlation link, NOT a parent-child relationship
+	var deliveryLink *trace.Link
+	if pr.Annotations != nil && pr.Annotations[DeliveryTraceparentAnnotation] != "" {
+		deliveryTraceparent := pr.Annotations[DeliveryTraceparentAnnotation]
+		// Parse delivery traceparent
+		deliveryCarrier := map[string]string{"traceparent": deliveryTraceparent}
+		deliveryCtx := pro.Extract(ctx, propagation.MapCarrier(deliveryCarrier))
+		deliverySpanCtx := trace.SpanContextFromContext(deliveryCtx)
+		if deliverySpanCtx.IsValid() {
+			// Prepare span link (NOT parent-child relationship)
+			deliveryLink = &trace.Link{
+				SpanContext: deliverySpanCtx,
+				Attributes: []attribute.KeyValue{
+					attribute.String("link.type", "delivery_trace"),
+				},
+			}
+			logger.Debugf("prepared span link to delivery trace: %s", deliveryTraceparent)
+		} else {
+			logger.Warnf("invalid deliveryTraceparent annotation value: %s", deliveryTraceparent)
+		}
+	}
+
 	// Create a new root span since there was no parent spanContext provided through annotations
-	ctxWithTrace, span := tracerProvider.Tracer(TracerName).Start(ctx, "PipelineRun:Reconciler")
+	// Add span link if delivery traceparent was provided
+	var spanStartOpts []trace.SpanStartOption
+	if deliveryLink != nil {
+		spanStartOpts = append(spanStartOpts, trace.WithLinks(*deliveryLink))
+	}
+	ctxWithTrace, span := tracerProvider.Tracer(TracerName).Start(ctx, "PipelineRun:Reconciler", spanStartOpts...)
 	defer span.End()
 	span.SetAttributes(attribute.String("pipelinerun", pr.Name), attribute.String("namespace", pr.Namespace))
 

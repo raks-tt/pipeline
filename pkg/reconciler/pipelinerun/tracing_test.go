@@ -14,6 +14,7 @@ limitations under the License.
 package pipelinerun
 
 import (
+	"strings"
 	"testing"
 
 	v1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
@@ -34,6 +35,9 @@ func TestInitTracing(t *testing.T) {
 		expectSpanContextStatus bool
 		expectValidSpanContext  bool
 		parentTraceID           string
+		expectDifferentTraceID  string
+		parentTraceIDPrefix     string
+		parentSpanID            string
 	}{{
 		name: "with-tracerprovider-no-parent-trace",
 		pipelineRun: &v1.PipelineRun{
@@ -85,6 +89,75 @@ func TestInitTracing(t *testing.T) {
 		tracerProvider:          trace.NewNoopTracerProvider(),
 		expectSpanContextStatus: false,
 		expectValidSpanContext:  false,
+	}, {
+		name: "with-delivery-traceparent-annotation",
+		pipelineRun: &v1.PipelineRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "testns",
+				Annotations: map[string]string{
+					"tekton.dev/deliveryTraceparent": "00-0f57e147e992b304d977436289d10628-73d5909e31793992-01",
+				},
+			},
+		},
+		tracerProvider:          tracesdk.NewTracerProvider(),
+		expectSpanContextStatus: true,
+		expectValidSpanContext:  true,
+		expectDifferentTraceID:  "0f57e147e992b304d977436289d10628",
+		// Should create independent Tekton root span with new trace ID
+	}, {
+		name: "with-invalid-delivery-traceparent-annotation",
+		pipelineRun: &v1.PipelineRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "testns",
+				Annotations: map[string]string{
+					"tekton.dev/deliveryTraceparent": "invalid-traceparent",
+				},
+			},
+		},
+		tracerProvider:          tracesdk.NewTracerProvider(),
+		expectSpanContextStatus: true,
+		expectValidSpanContext:  true,
+	}, {
+		name: "status-spancontext-takes-precedence-over-both-annotations",
+		pipelineRun: &v1.PipelineRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "testns",
+				Annotations: map[string]string{
+					"tekton.dev/pipelinerunSpanContext": "{\"traceparent\":\"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1-bbbbbbbbbbbbbbbb-01\"}",
+					"tekton.dev/deliveryTraceparent":    "00-ccccccccccccccccccccccccccccccc2-dddddddddddddddd-01",
+				},
+			},
+			Status: v1.PipelineRunStatus{
+				PipelineRunStatusFields: v1.PipelineRunStatusFields{
+					SpanContext: map[string]string{
+						"traceparent": "00-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3-ffffffffffffffff-01",
+					},
+				},
+			},
+		},
+		tracerProvider:          tracesdk.NewTracerProvider(),
+		expectSpanContextStatus: true,
+		expectValidSpanContext:  true,
+		parentTraceID:           "00-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3-ffffffffffffffff-01",
+	}, {
+		name: "pipelinerun-spancontext-takes-precedence-over-delivery-traceparent",
+		pipelineRun: &v1.PipelineRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "testns",
+				Annotations: map[string]string{
+					"tekton.dev/pipelinerunSpanContext": "{\"traceparent\":\"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1-bbbbbbbbbbbbbbbb-01\"}",
+					"tekton.dev/deliveryTraceparent":    "00-ccccccccccccccccccccccccccccccc2-dddddddddddddddd-01",
+				},
+			},
+		},
+		tracerProvider:          tracesdk.NewTracerProvider(),
+		expectSpanContextStatus: true,
+		expectValidSpanContext:  true,
+		parentTraceID:           "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1-bbbbbbbbbbbbbbbb-01",
 	}}
 
 	for _, tc := range testcases {
@@ -105,13 +178,38 @@ func TestInitTracing(t *testing.T) {
 					t.Fatalf("spanContext not added to annotations")
 				}
 
-				parentID := pr.Status.SpanContext["traceparent"]
-				if len(parentID) != 55 {
-					t.Errorf("invalid trace Id")
+				traceparent := pr.Status.SpanContext["traceparent"]
+				if len(traceparent) != 55 {
+					t.Errorf("invalid traceparent length: got %d, want 55", len(traceparent))
 				}
 
-				if tc.parentTraceID != "" && parentID != tc.parentTraceID {
-					t.Errorf("invalid trace Id propagated, %s", parentID)
+				if tc.parentTraceID != "" && traceparent != tc.parentTraceID {
+					t.Errorf("traceparent mismatch: got %s, want %s", traceparent, tc.parentTraceID)
+				}
+				// Validate DIFFERENT trace-id (for span links case)
+				if tc.expectDifferentTraceID != "" {
+					parts := strings.Split(traceparent, "-")
+					if len(parts) < 2 {
+						t.Errorf("invalid traceparent format: %s", traceparent)
+					} else {
+						executionTraceID := parts[1]
+						if executionTraceID == tc.expectDifferentTraceID {
+							t.Errorf("execution trace-id should be DIFFERENT from delivery trace-id, got same: %s", executionTraceID)
+						}
+						t.Logf("execution trace-id: %s (different from delivery trace-id: %s) ✓", executionTraceID, tc.expectDifferentTraceID)
+					}
+				}
+
+				if tc.parentTraceIDPrefix != "" {
+					if !strings.HasPrefix(traceparent, tc.parentTraceIDPrefix) {
+						t.Errorf("traceparent should have prefix %s, got %s", tc.parentTraceIDPrefix, traceparent)
+					}
+					if tc.parentSpanID != "" {
+						parts := strings.Split(traceparent, "-")
+						if len(parts) >= 3 && parts[2] == tc.parentSpanID {
+							t.Errorf("child span ID should differ from parent: %s", parts[2])
+						}
+					}
 				}
 			}
 		})
