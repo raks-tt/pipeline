@@ -64,8 +64,9 @@ func initTracing(ctx context.Context, tracerProvider trace.TracerProvider, pr *v
 		return pro.Extract(ctx, propagation.MapCarrier(pr.Status.SpanContext))
 	}
 
-	// Adopt external delivery traceparent as remote parent
-	// Add span link to delivery trace if annotation exists
+	// Parse delivery traceparent for span link (if annotation exists)
+	// This creates a correlation link, NOT a parent-child relationship
+	var deliveryLink *trace.Link
 	if pr.Annotations != nil && pr.Annotations[DeliveryTraceparentAnnotation] != "" {
 		deliveryTraceparent := pr.Annotations[DeliveryTraceparentAnnotation]
 		// Parse delivery traceparent
@@ -73,21 +74,26 @@ func initTracing(ctx context.Context, tracerProvider trace.TracerProvider, pr *v
 		deliveryCtx := pro.Extract(ctx, propagation.MapCarrier(deliveryCarrier))
 		deliverySpanCtx := trace.SpanContextFromContext(deliveryCtx)
 		if deliverySpanCtx.IsValid() {
-			// Add span link (NOT parent-child relationship)
-			span.AddLink(trace.Link{
+			// Prepare span link (NOT parent-child relationship)
+			deliveryLink = &trace.Link{
 				SpanContext: deliverySpanCtx,
 				Attributes: []attribute.KeyValue{
 					attribute.String("link.type", "delivery_trace"),
 				},
-			})
-			logger.Debugf("added span link to delivery trace: %s", deliveryTraceparent)
+			}
+			logger.Debugf("prepared span link to delivery trace: %s", deliveryTraceparent)
 		} else {
 			logger.Warnf("invalid deliveryTraceparent annotation value: %s", deliveryTraceparent)
 		}
 	}
 
 	// Create a new root span since there was no parent spanContext provided through annotations
-	ctxWithTrace, span := tracerProvider.Tracer(TracerName).Start(ctx, "PipelineRun:Reconciler")
+	// Add span link if delivery traceparent was provided
+	var spanStartOpts []trace.SpanStartOption
+	if deliveryLink != nil {
+		spanStartOpts = append(spanStartOpts, trace.WithLinks(*deliveryLink))
+	}
+	ctxWithTrace, span := tracerProvider.Tracer(TracerName).Start(ctx, "PipelineRun:Reconciler", spanStartOpts...)
 	defer span.End()
 	span.SetAttributes(attribute.String("pipelinerun", pr.Name), attribute.String("namespace", pr.Namespace))
 

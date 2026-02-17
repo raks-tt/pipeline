@@ -35,6 +35,7 @@ func TestInitTracing(t *testing.T) {
 		expectSpanContextStatus bool
 		expectValidSpanContext  bool
 		parentTraceID           string
+		expectDifferentTraceID  string
 		parentTraceIDPrefix     string
 		parentSpanID            string
 	}{{
@@ -102,7 +103,8 @@ func TestInitTracing(t *testing.T) {
 		tracerProvider:          tracesdk.NewTracerProvider(),
 		expectSpanContextStatus: true,
 		expectValidSpanContext:  true,
-		parentTraceID:           "00-0f57e147e992b304d977436289d10628-73d5909e31793992-01",
+		expectDifferentTraceID:  "0f57e147e992b304d977436289d10628",
+		// Should create independent Tekton root span with new trace ID
 	}, {
 		name: "with-invalid-delivery-traceparent-annotation",
 		pipelineRun: &v1.PipelineRun{
@@ -183,6 +185,19 @@ func TestInitTracing(t *testing.T) {
 
 				if tc.parentTraceID != "" && traceparent != tc.parentTraceID {
 					t.Errorf("traceparent mismatch: got %s, want %s", traceparent, tc.parentTraceID)
+				}
+				// Validate DIFFERENT trace-id (for span links case)
+				if tc.expectDifferentTraceID != "" {
+					parts := strings.Split(traceparent, "-")
+					if len(parts) < 2 {
+						t.Errorf("invalid traceparent format: %s", traceparent)
+					} else {
+						executionTraceID := parts[1]
+						if executionTraceID == tc.expectDifferentTraceID {
+							t.Errorf("execution trace-id should be DIFFERENT from delivery trace-id, got same: %s", executionTraceID)
+						}
+						t.Logf("execution trace-id: %s (different from delivery trace-id: %s) ✓", executionTraceID, tc.expectDifferentTraceID)
+					}
 				}
 
 				if tc.parentTraceIDPrefix != "" {
